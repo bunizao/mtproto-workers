@@ -1,0 +1,52 @@
+{
+  "name": "aes-ige",
+  "version": "0.1.0",
+  "description": "AES-IGE for Telegram's MTProto, in plain JavaScript: small, fast in V8, MIT, and a stand-in for @cryptography/aes",
+  "license": "MIT",
+  "author": "bunizao",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/bunizao/mtproto-workers.git",
+    "directory": "packages/aes-ige"
+  },
+  "homepage": "https://github.com/bunizao/mtproto-workers/tree/master/packages/aes-ige#readme",
+  "bugs": "https://github.com/bunizao/mtproto-workers/issues",
+  "type": "module",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "sideEffects": false,
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.build.json && bun build src/index.ts --format=cjs --target=node --outfile=dist/index.cjs && cp dist/index.d.ts dist/index.d.cts",
+    "prepack": "bun run build"
+  },
+  "keywords": [
+    "aes",
+    "ige",
+    "aes-ige",
+    "telegram",
+    "mtproto",
+    "gramjs",
+    "cloudflare-workers"
+  ],
+  "engines": {
+    "node": ">=18"
+  }
+}

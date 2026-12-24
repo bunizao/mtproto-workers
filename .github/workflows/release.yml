@@ -1,10 +1,12 @@
 name: Release
 
-# Puts the package on npm when its version is tagged: v0.1.0.
+# Puts a package on npm when its version is tagged: v0.1.0 for mtproto-workers,
+# aes-ige-v0.1.0 for aes-ige.
 on:
   push:
     tags:
       - v*
+      - aes-ige-v*
 
 permissions:
   contents: read
@@ -18,19 +20,22 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      PACKAGE_DIR: ${{ startsWith(github.ref_name, 'aes-ige-v') && 'packages/aes-ige' || '.' }}
+      TAG_PREFIX: ${{ startsWith(github.ref_name, 'aes-ige-v') && 'aes-ige-v' || 'v' }}
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
       # npm trusts this workflow by its OIDC token, so no token is kept here.
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
 
       # This job holds id-token: write; no dependency lifecycle script runs
       # next to it.
@@ -39,8 +44,9 @@ jobs:
       - name: Verify release tag
         env:
           RELEASE_TAG: ${{ github.ref_name }}
-        run: test "$RELEASE_TAG" = "v$(node -p "require('./package.json').version")"
+        run: test "$RELEASE_TAG" = "$TAG_PREFIX$(node -p "require('./$PACKAGE_DIR/package.json').version")"
 
       - run: bun run check && bun test
 
       - run: npm publish --access public
+        working-directory: ${{ env.PACKAGE_DIR }}

@@ -11,6 +11,9 @@
   "homepage": "https://github.com/bunizao/mtproto-workers#readme",
   "bugs": "https://github.com/bunizao/mtproto-workers/issues",
   "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
@@ -22,16 +25,18 @@
   "files": [
     "dist",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "NOTICE.md"
   ],
   "sideEffects": false,
   "scripts": {
-    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "build": "bun run --cwd packages/aes-ige build && rm -rf dist && tsc -p tsconfig.build.json && cp src/tl-readers.js src/tl-readers.d.ts dist/",
     "check": "tsc --noEmit",
     "test": "bun test",
     "prepack": "bun run build",
     "size": "cd examples/channel-watcher && wrangler deploy --dry-run --outdir ../../.size && gzip -9 -k -f ../../.size/index.js && ls -l ../../.size/index.js.gz",
-    "session": "bun run scripts/make-session.ts"
+    "session": "bun run scripts/make-session.ts",
+    "readers": "bun run scripts/make-reader.ts"
   },
   "keywords": [
     "telegram",
@@ -44,12 +49,12 @@
     "mtcute"
   ],
   "dependencies": {
-    "@mtcute/tl": "^223.0.0",
     "@mtcute/tl-runtime": "^0.32.0",
-    "@noble/ciphers": "^2.5.0"
+    "aes-ige": "^0.1.0"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20250906.0",
+    "@mtcute/tl": "223.0.0",
     "@types/bun": "^1.2.0",
     "long": "^5.3.2",
     "telegram": "^2.26.22",
