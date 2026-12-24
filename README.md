@@ -4,6 +4,10 @@
 
 It has been doing exactly that in production since 2026-09-03: a Durable Object wakes up every five minutes, asks Telegram what changed in a channel (`updates.getChannelDifference`), and forwards the result. Zero VPS. Zero long-lived process. Zero gramJS.
 
+```sh
+npm install mtproto-workers
+```
+
 ```ts
 import { getChannelDifference } from 'mtproto-workers';
 
@@ -43,7 +47,7 @@ The blocker was never crypto or TL. It was the mental model: every client librar
 The whole client is ~900 lines of TypeScript and three small dependencies. Nothing here is a wrapper around gramJS or mtcute's client class.
 
 - **Transport** (`src/transport.ts`): obfuscated abridged MTProto over a Workers *outbound* WebSocket. `fetch('https://venus.web.telegram.org/apiws', { headers: { Upgrade: 'websocket' } })`, then `response.webSocket.accept()`. The 64-byte obfuscation header is generated with the forbidden-prefix rules (`0xef`, `HEAD`, `POST`, `GET `, `0xeeeeeeee`, zero bytes 4..8). AES-256-CTR runs on WebCrypto with a partial-block carry so packets need not align to 16 bytes. Abridged framing handles both the 1-byte and the `0x7f` + 3-byte length forms.
-- **Message layer** (`src/client.ts`): MTProto 2.0 KDF (`x = 0` client → server, `8` server → client), `msg_key` from `SHA-256(authKey[88..120] ‖ plaintext)[8..24]`, AES-IGE via `@cryptography/aes`, 12–27 bytes of random padding, `msg_id` as unix time in 2⁻³² s rounded to a multiple of 4 and strictly increasing. Inbound: `auth_key_id` check, `msg_key` recomputation, session id check, length sanity.
+- **Message layer** (`src/client.ts`): MTProto 2.0 KDF (`x = 0` client → server, `8` server → client), `msg_key` from `SHA-256(authKey[88..120] ‖ plaintext)[8..24]`, AES-IGE over the block cipher of `@noble/ciphers`, 12–27 bytes of random padding, `msg_id` as unix time in 2⁻³² s rounded to a multiple of 4 and strictly increasing. Inbound: `auth_key_id` check, `msg_key` recomputation, session id check, length sanity.
 - **Protocol state machine** (`src/client.ts`): `msg_container`, `rpc_result`, `bad_server_salt` (retry with the salt Telegram sent), `bad_msg_notification` codes 16/17 (clock skew, retry with a fresh id), `new_session_created` (adopt salt), `gzip_packed`, `msgs_ack`. Content-related server messages are acked before the socket closes, so Telegram does not resend them into the void.
 - **TL** (`src/tl.ts`): a 60-line hand writer (`uint`, `int`, `long`, `string`, `bytes`, `vector`) for requests, and the generated `@mtcute/tl` reader map for responses. That reader map is the one dependency that costs bytes, and it is why any layer-223 constructor decodes without you writing a parser.
 - **Session** (`src/session.ts`): parses a gramJS `StringSession` (version 1). The auth key inside it is the product of the DH handshake you ran once on a laptop. The Worker never runs `req_pq`. It reuses the key across every alarm, every eviction, every redeploy.
@@ -58,9 +62,9 @@ Design rule that makes it fit in the budget: **one RPC per socket.** Connect, se
 | `getChannelDifference`, empty result | 3 ms | 4 ms |
 | `getChannelDifference`, one page of updates | 4 ms | 8 ms |
 
-50 alarms in a row, 0 killed by `exceededResources`. Wall time per tick is 1.5–2.5 s, almost all of it waiting on Telegram; CPU is what the platform bills and kills on.
+50 alarms in a row, 0 killed by `exceededResources`. The AES underneath has changed since; opening a 4 kB answer takes it 0.07 ms against 0.05 ms before. Wall time per tick is 1.5–2.5 s, almost all of it waiting on Telegram; CPU is what the platform bills and kills on.
 
-Bundle for the example Durable Object: **392 KiB raw, 72.7 KiB gzip**, of which the TL reader map is the majority. The production deployment this was extracted from measures 65.7 KiB.
+Bundle for the example Durable Object: **417 KiB raw, 76.9 KiB gzip**, of which the TL reader map is the majority. The production deployment this was extracted from measures 65.7 KiB.
 
 The auth key survived every DO eviction, `wrangler deploy`, and a deliberate `ctx.abort()` test. Telegram only requires `initConnection` once per key + layer, so after the first successful call every subsequent request is a naked method.
 
@@ -145,20 +149,22 @@ To call any other method: serialize it with `@mtcute/tl`'s writer map (`TlBinary
 - Layer 223, pinned by `@mtcute/tl`. Bump the dependency to move.
 - `msg_id` uses `Date.now()` with no server time offset. Telegram tolerates ~30 s of skew and the client retries on codes 16/17; Workers clocks have not been a problem in production.
 - Only the DC the session was created on is contacted. No DC migration. If your account lives on DC 4 the session says so and the client goes to `vesta`.
-- Not audited. The crypto matches the gramJS IGE vectors and Node's AES-CTR bit for bit (see `test/`), and the TL encoder is checked against mtcute's generated writer, but this is a from-scratch implementation of a protocol with sharp edges. Use a dedicated account.
+- Not audited. The block cipher and the hashes are other people's, the IGE chain and the message layer are written here. The crypto matches the gramJS IGE vectors and Node's AES-CTR bit for bit (see `test/`), and the TL encoder is checked against mtcute's generated writer, but this is a from-scratch implementation of a protocol with sharp edges. Use a dedicated account.
 
 ## Development
 
 ```bash
 bun install
 bun run check     # tsc
-bun test          # crypto vectors, TL oracle, reducers
+bun test          # crypto vectors, TL oracle, reducers, whole calls against a played Telegram
 bun run size      # wrangler dry-run of the example + gzip
 bun run build     # dist/ with declarations
 ```
 
+To release, raise `version` in `package.json`, merge, then push the tag `v<version>`. `release.yml` publishes it to npm.
+
 ## Credits
 
-Extracted from the `mood-converge` Worker behind [buxx.me](https://buxx.me), where it replaced a VPS reconcile job. IGE from [`@cryptography/aes`](https://github.com/spalt08/cryptography). TL schema and reader from [mtcute](https://github.com/mtcute/mtcute). Session format from [gramJS](https://github.com/gram-js/gramjs).
+Extracted from the `mood-converge` Worker behind [buxx.me](https://buxx.me), where it replaced a VPS reconcile job. AES from [`@noble/ciphers`](https://github.com/paulmillr/noble-ciphers). TL schema and reader from [mtcute](https://github.com/mtcute/mtcute). Session format from [gramJS](https://github.com/gram-js/gramjs).
 
 MIT.

@@ -1,4 +1,4 @@
-import { IGE } from '@cryptography/aes';
+import { unsafe } from '@noble/ciphers/aes.js';
 
 export function concatBytes(...parts: Uint8Array[]): Uint8Array<ArrayBuffer> {
   const length = parts.reduce((total, part) => total + part.length, 0);
@@ -28,21 +28,40 @@ export async function digest(algorithm: 'SHA-1' | 'SHA-256', value: Uint8Array):
   return new Uint8Array(await crypto.subtle.digest(algorithm, value.slice().buffer));
 }
 
-function wordsToBytes(words: Uint32Array): Uint8Array {
-  const bytes = new Uint8Array(words.length * 4);
-  const view = new DataView(bytes.buffer);
-  for (let index = 0; index < words.length; index += 1) {
-    view.setUint32(index * 4, words[index], false);
+/**
+ * AES in IGE mode, which WebCrypto does not have. Both directions are the same
+ * chain, `out[i] = cipher(in[i] ^ out[i-1]) ^ in[i-1]`, and differ in the block
+ * cipher and in which half of the IV stands for which side of block zero.
+ */
+function ige(value: Uint8Array, cipher: (block: Uint8Array) => void, previousOut: Uint8Array, previousIn: Uint8Array): Uint8Array {
+  if (value.length % 16 !== 0) throw new Error('AES-IGE takes whole 16-byte blocks');
+  const words = (bytes: Uint8Array) => new Uint32Array(bytes.slice().buffer);
+  const input = words(value);
+  const output = new Uint32Array(input.length);
+  const block = new Uint32Array(4);
+  const blockBytes = new Uint8Array(block.buffer);
+  const before = words(previousIn);
+  const chain = words(previousOut);
+  for (let offset = 0; offset < input.length; offset += 4) {
+    for (let word = 0; word < 4; word += 1) block[word] = input[offset + word] ^ chain[word];
+    cipher(blockBytes);
+    for (let word = 0; word < 4; word += 1) {
+      chain[word] = block[word] ^ before[word];
+      before[word] = input[offset + word];
+      output[offset + word] = chain[word];
+    }
   }
-  return bytes;
+  return new Uint8Array(output.buffer);
 }
 
 export function igeEncrypt(value: Uint8Array, key: Uint8Array, iv: Uint8Array): Uint8Array {
-  return wordsToBytes(new IGE(key, iv).encrypt(value));
+  const schedule = unsafe.expandKeyLE(key);
+  return ige(value, (block) => unsafe.encryptBlock(schedule, block), iv.subarray(0, 16), iv.subarray(16, 32));
 }
 
 export function igeDecrypt(value: Uint8Array, key: Uint8Array, iv: Uint8Array): Uint8Array {
-  return wordsToBytes(new IGE(key, iv).decrypt(value));
+  const schedule = unsafe.expandKeyDecLE(key);
+  return ige(value, (block) => unsafe.decryptBlock(schedule, block), iv.subarray(16, 32), iv.subarray(0, 16));
 }
 
 function incrementCounter(counter: Uint8Array, blocks: number): void {

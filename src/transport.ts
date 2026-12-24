@@ -1,4 +1,4 @@
-import { AesCtrStream, concatBytes, randomBytes } from './crypto';
+import { AesCtrStream, concatBytes, randomBytes } from './crypto.ts';
 
 type PacketWaiter = {
   resolve: (packet: Uint8Array) => void;

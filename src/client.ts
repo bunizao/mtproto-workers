@@ -1,7 +1,7 @@
-import { concatBytes, digest, equalBytes, igeDecrypt, igeEncrypt, randomBytes } from './crypto';
-import { TELEGRAM_DC_HOSTS, parseStringSession } from './session';
-import { decodeTlObject, encodeMsgsAck, gunzip, readTlBytes, rpcErrorFrom, type TlObject } from './tl';
-import { WorkerWebSocketTransport } from './transport';
+import { concatBytes, digest, equalBytes, igeDecrypt, igeEncrypt, randomBytes } from './crypto.ts';
+import { TELEGRAM_DC_HOSTS, parseStringSession } from './session.ts';
+import { decodeTlObject, encodeMsgsAck, gunzip, readTlBytes, rpcErrorFrom, type TlObject } from './tl.ts';
+import { WorkerWebSocketTransport } from './transport.ts';
 
 const RPC_RESULT = 0xf35c6d01;
 const MSG_CONTAINER = 0x73f1f8dc;

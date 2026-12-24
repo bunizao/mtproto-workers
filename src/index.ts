@@ -1,5 +1,5 @@
-export { invoke, probeTransport, type InvokeInput, type InvokeResult } from './client';
-export { parseStringSession, TELEGRAM_DC_HOSTS, type Session } from './session';
+export { invoke, probeTransport, type InvokeInput, type InvokeResult } from './client.ts';
+export { parseStringSession, TELEGRAM_DC_HOSTS, type Session } from './session.ts';
 export {
   TL_LAYER,
   TlWriter,
@@ -8,9 +8,9 @@ export {
   wrapInitConnection,
   type InitConnection,
   type TlObject,
-} from './tl';
-export { WorkerWebSocketTransport } from './transport';
-export { AesCtrStream, igeDecrypt, igeEncrypt } from './crypto';
+} from './tl.ts';
+export { WorkerWebSocketTransport } from './transport.ts';
+export { AesCtrStream, igeDecrypt, igeEncrypt } from './crypto.ts';
 export {
   checkMessages,
   encodeChannelDifferenceRequest,
@@ -21,4 +21,4 @@ export {
   type ChannelCallInput,
   type ChannelDiff,
   type InputChannel,
-} from './methods/channels';
+} from './methods/channels.ts';
