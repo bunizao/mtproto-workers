@@ -28,40 +28,49 @@ export async function digest(algorithm: 'SHA-1' | 'SHA-256', value: Uint8Array):
   return new Uint8Array(await crypto.subtle.digest(algorithm, value.slice().buffer));
 }
 
+type Block = { s0: number; s1: number; s2: number; s3: number };
+type BlockCipher = (schedule: Uint32Array, s0: number, s1: number, s2: number, s3: number) => Block;
+
+function wordsOf(bytes: Uint8Array): Uint32Array {
+  return new Uint32Array(bytes.slice().buffer);
+}
+
 /**
  * AES in IGE mode, which WebCrypto does not have. Both directions are the same
  * chain, `out[i] = cipher(in[i] ^ out[i-1]) ^ in[i-1]`, and differ in the block
  * cipher and in which half of the IV stands for which side of block zero.
+ * The chain is held in locals: this loop is most of the CPU a call takes.
  */
-function ige(value: Uint8Array, cipher: (block: Uint8Array) => void, previousOut: Uint8Array, previousIn: Uint8Array): Uint8Array {
+function ige(value: Uint8Array, cipher: BlockCipher, schedule: Uint32Array, previousOut: Uint8Array, previousIn: Uint8Array): Uint8Array {
   if (value.length % 16 !== 0) throw new Error('AES-IGE takes whole 16-byte blocks');
-  const words = (bytes: Uint8Array) => new Uint32Array(bytes.slice().buffer);
-  const input = words(value);
+  const input = wordsOf(value);
   const output = new Uint32Array(input.length);
-  const block = new Uint32Array(4);
-  const blockBytes = new Uint8Array(block.buffer);
-  const before = words(previousIn);
-  const chain = words(previousOut);
+  let [out0, out1, out2, out3] = wordsOf(previousOut);
+  let [in0, in1, in2, in3] = wordsOf(previousIn);
   for (let offset = 0; offset < input.length; offset += 4) {
-    for (let word = 0; word < 4; word += 1) block[word] = input[offset + word] ^ chain[word];
-    cipher(blockBytes);
-    for (let word = 0; word < 4; word += 1) {
-      chain[word] = block[word] ^ before[word];
-      before[word] = input[offset + word];
-      output[offset + word] = chain[word];
-    }
+    const next0 = input[offset];
+    const next1 = input[offset + 1];
+    const next2 = input[offset + 2];
+    const next3 = input[offset + 3];
+    const block = cipher(schedule, next0 ^ out0, next1 ^ out1, next2 ^ out2, next3 ^ out3);
+    output[offset] = out0 = block.s0 ^ in0;
+    output[offset + 1] = out1 = block.s1 ^ in1;
+    output[offset + 2] = out2 = block.s2 ^ in2;
+    output[offset + 3] = out3 = block.s3 ^ in3;
+    in0 = next0;
+    in1 = next1;
+    in2 = next2;
+    in3 = next3;
   }
   return new Uint8Array(output.buffer);
 }
 
 export function igeEncrypt(value: Uint8Array, key: Uint8Array, iv: Uint8Array): Uint8Array {
-  const schedule = unsafe.expandKeyLE(key);
-  return ige(value, (block) => unsafe.encryptBlock(schedule, block), iv.subarray(0, 16), iv.subarray(16, 32));
+  return ige(value, unsafe.encrypt, unsafe.expandKeyLE(key), iv.subarray(0, 16), iv.subarray(16, 32));
 }
 
 export function igeDecrypt(value: Uint8Array, key: Uint8Array, iv: Uint8Array): Uint8Array {
-  const schedule = unsafe.expandKeyDecLE(key);
-  return ige(value, (block) => unsafe.decryptBlock(schedule, block), iv.subarray(16, 32), iv.subarray(0, 16));
+  return ige(value, unsafe.decrypt, unsafe.expandKeyDecLE(key), iv.subarray(16, 32), iv.subarray(0, 16));
 }
 
 function incrementCounter(counter: Uint8Array, blocks: number): void {
@@ -73,9 +82,10 @@ function incrementCounter(counter: Uint8Array, blocks: number): void {
   }
 }
 
-/** Stateful AES-CTR stream over WebCrypto, including partial-block carry. */
+/** Stateful AES-CTR stream over WebCrypto. A call may start and end inside a block. */
 export class AesCtrStream {
-  private leftover = new Uint8Array();
+  /** Bytes of the current counter block already used. */
+  private used = 0;
 
   private constructor(
     private readonly key: CryptoKey,
@@ -90,31 +100,16 @@ export class AesCtrStream {
   }
 
   async apply(value: Uint8Array): Promise<Uint8Array> {
-    const result = new Uint8Array(value.length);
-    let offset = 0;
-    if (this.leftover.length > 0) {
-      const length = Math.min(value.length, this.leftover.length);
-      for (let index = 0; index < length; index += 1) {
-        result[index] = value[index] ^ this.leftover[index];
-      }
-      this.leftover = this.leftover.subarray(length);
-      offset = length;
-    }
-    if (offset === value.length) return result;
+    const used = this.used;
+    const counter = this.counter.slice();
+    const end = used + value.length;
+    incrementCounter(this.counter, Math.floor(end / 16));
+    this.used = end % 16;
 
-    const remaining = value.length - offset;
-    const blocks = Math.ceil(remaining / 16);
-    const stream = new Uint8Array(await crypto.subtle.encrypt(
-      { name: 'AES-CTR', counter: this.counter, length: 128 },
-      this.key,
-      new Uint8Array(blocks * 16).buffer,
-    ));
-    incrementCounter(this.counter, blocks);
-    for (let index = 0; index < remaining; index += 1) {
-      result[offset + index] = value[offset + index] ^ stream[index];
-    }
-    this.leftover = stream.subarray(remaining);
-    return result;
+    // Pad to where the block began, so WebCrypto does the XOR as well.
+    const padded = new Uint8Array(end);
+    padded.set(value, used);
+    const result = await crypto.subtle.encrypt({ name: 'AES-CTR', counter, length: 128 }, this.key, padded);
+    return new Uint8Array(result.slice(used));
   }
 }
-

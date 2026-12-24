@@ -62,7 +62,7 @@ Design rule that makes it fit in the budget: **one RPC per socket.** Connect, se
 | `getChannelDifference`, empty result | 3 ms | 4 ms |
 | `getChannelDifference`, one page of updates | 4 ms | 8 ms |
 
-50 alarms in a row, 0 killed by `exceededResources`. The AES underneath has changed since; opening a 4 kB answer takes it 0.07 ms against 0.05 ms before. Wall time per tick is 1.5–2.5 s, almost all of it waiting on Telegram; CPU is what the platform bills and kills on.
+50 alarms in a row, 0 killed by `exceededResources`. The AES underneath has changed since: in a local workerd, opening a 4 kB answer takes 0.03 ms against 0.05 ms before, and a 64 kB one 0.53 ms against 0.77 ms. Wall time per tick is 1.5–2.5 s, almost all of it waiting on Telegram; CPU is what the platform bills and kills on.
 
 Bundle for the example Durable Object: **417 KiB raw, 76.9 KiB gzip**, of which the TL reader map is the majority. The production deployment this was extracted from measures 65.7 KiB.
 
