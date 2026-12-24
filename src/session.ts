@@ -18,7 +18,8 @@ export const TELEGRAM_DC_HOSTS: Record<number, string> = {
 export function parseStringSession(value: string): Session {
   if (!value.startsWith('1')) throw new Error('Unsupported StringSession version');
   const binary = atob(value.slice(1));
-  const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
   const view = new DataView(bytes.buffer);
   const dcId = view.getUint8(0);
   const addressLength = view.getInt16(1, false);
