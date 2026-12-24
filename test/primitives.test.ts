@@ -1,12 +1,15 @@
 import { describe, expect, test } from 'bun:test';
-import { createCipheriv } from 'node:crypto';
+import { createCipheriv, randomBytes } from 'node:crypto';
 import { Buffer } from 'node:buffer';
+import { __tlReaderMap } from '@mtcute/tl/binary/reader.js';
 import { __tlWriterMap } from '@mtcute/tl/binary/writer.js';
 import { TlBinaryWriter } from '@mtcute/tl-runtime';
 import Long from 'long';
 import { AesCtrStream, concatBytes, igeDecrypt, igeEncrypt } from '../src/crypto';
 import { parseStringSession } from '../src/session';
 import { TlWriter, decodeTlObject, encodeMsgsAck, wrapInitConnection } from '../src/tl';
+import { loadReader, readers } from '../src/tl-readers.js';
+import { makeReaders } from '../scripts/make-reader';
 import {
   encodeChannelDifferenceRequest,
   encodeGetMessagesRequest,
@@ -29,6 +32,19 @@ describe('crypto', () => {
       await stream.apply(input.slice(26)),
     );
     expect(Buffer.from(actual)).toEqual(expected);
+  });
+
+  test('carries the counter of AES-CTR past its bytes', async () => {
+    const key = new Uint8Array(randomBytes(32));
+    for (const tail of [250, 255]) {
+      const counter = new Uint8Array(16).fill(255, 1).fill(tail, 15);
+      const input = new Uint8Array(randomBytes(70_000));
+      const expected = createCipheriv('aes-256-ctr', key, counter).update(input);
+      const stream = await AesCtrStream.create(key, counter);
+      const parts: Uint8Array[] = [];
+      for (let at = 0, size = 1; at < input.length; at += size, size = (size * 3) % 9973) parts.push(await stream.apply(input.subarray(at, at + size)));
+      expect(Buffer.from(concatBytes(...parts)).equals(expected)).toBe(true);
+    }
   });
 
   test('matches the GramJS AES-IGE reference vector', () => {
@@ -146,6 +162,14 @@ describe('TL reader', () => {
     const value = await decodeTlObject(bytes);
     expect(value._).toBe('messages.messages');
     expect((value.messages as Array<{ id: number }>)[0].id).toBe(7);
+  });
+
+  test('has every reader of the installed @mtcute/tl', async () => {
+    expect(await Bun.file(new URL('../src/tl-readers.js', import.meta.url)).text()).toBe(await makeReaders());
+    const ids = Object.keys(__tlReaderMap).filter((id) => /^\d+$/.test(id)).map(Number);
+    for (const id of ids) if (!(id in readers)) loadReader(id);
+    expect(ids.length).toBeGreaterThan(1500);
+    expect(Object.keys(readers).filter((id) => readers[Number(id)]).map(Number)).toEqual(ids.sort((left, right) => left - right));
   });
 
   test('decodes rpc_error and gzip_packed', async () => {

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { gzipSync } from 'node:zlib';
 import { __tlWriterMap } from '@mtcute/tl/binary/writer.js';
 import { TlBinaryWriter } from '@mtcute/tl-runtime';
-import { getChannelDifference, RpcError } from '../src/index.ts';
+import { getChannelDifference, invoke, RpcError, TransportError } from '../src/index.ts';
 import { AesCtrStream, concatBytes, digest, igeDecrypt, igeEncrypt, randomBytes } from '../src/crypto.ts';
 import { TlWriter, encodeMsgsAck } from '../src/tl.ts';
 
@@ -13,7 +13,16 @@ const authKey = randomBytes(256);
 const session = `1${btoa(String.fromCharCode(...concatBytes(new Uint8Array([2, 0, 4, 1, 2, 3, 4, 1, 187]), authKey)))}`;
 
 type Asked = { salt: bigint; sessionId: bigint; messageId: bigint; sequence: number; body: Uint8Array };
-type Reply = { body: Uint8Array; salt?: bigint; sequence?: number };
+type Reply = {
+  body: Uint8Array;
+  salt?: bigint;
+  sequence?: number;
+  /** Added to the id of the question. */
+  after?: bigint;
+  padding?: number;
+  /** Send `body` as a packet of its own. */
+  bare?: boolean;
+};
 
 async function keys(messageKey: Uint8Array, fromClient: boolean) {
   const x = fromClient ? 0 : 8;
@@ -64,13 +73,17 @@ class Telegram extends EventTarget {
     for (const reply of this.answer(asked, this.asked.length)) await this.say(asked, reply);
   }
 
-  private async say(asked: Asked, { body, salt = 42n, sequence = 1 }: Reply): Promise<void> {
-    const header = new TlWriter().long(salt).long(asked.sessionId).long(asked.messageId + 1n).int(sequence).int(body.length).result();
+  async say(asked: Asked, { body, salt = 42n, sequence = 1, after = 1n, padding, bare }: Reply): Promise<void> {
+    if (bare) return this.deliver(body);
+    const header = new TlWriter().long(salt).long(asked.sessionId).long(asked.messageId + after).int(sequence).int(body.length).result();
     const plain = concatBytes(header, body);
-    const inner = concatBytes(plain, randomBytes(12 + ((16 - ((plain.length + 12) % 16)) % 16)));
+    const inner = concatBytes(plain, randomBytes(padding ?? 12 + ((16 - ((plain.length + 12) % 16)) % 16)));
     const messageKey = (await digest('SHA-256', concatBytes(authKey.slice(96, 128), inner))).slice(8, 24);
     const [key, iv] = await keys(messageKey, false);
-    const packet = concatBytes((await digest('SHA-1', authKey)).slice(-8), messageKey, igeEncrypt(inner, key, iv));
+    await this.deliver(concatBytes((await digest('SHA-1', authKey)).slice(-8), messageKey, igeEncrypt(inner, key, iv)));
+  }
+
+  private async deliver(packet: Uint8Array): Promise<void> {
     const words = packet.length / 4;
     const prefix = words < 127 ? [words] : [0x7f, words & 0xff, (words >>> 8) & 0xff, words >>> 16];
     const frame = await this.writer!.apply(concatBytes(new Uint8Array(prefix), packet));
@@ -151,5 +164,72 @@ describe('invoke', () => {
     const telegram = connect((asked) => [{ body: new TlWriter().uint(0xedab447b).long(asked.messageId).int(asked.sequence).int(48).long(1n).result(), sequence: 0 }]);
     await expect(getChannelDifference(input)).rejects.toThrow('rejected the request 3 times');
     expect(telegram.asked).toHaveLength(3);
+  });
+
+  test('keeps the answer when the socket closes before the ack', async () => {
+    const telegram = connect((asked, count) => (count === 1 ? [{ body: result(asked.messageId, empty(8)) }] : []));
+    const say = telegram.say.bind(telegram);
+    telegram.say = async (asked, reply) => {
+      await say(asked, reply);
+      telegram.dispatchEvent(new Event('close'));
+    };
+    expect((await getChannelDifference(input)).diff.pts).toBe(8);
+  });
+
+  test('says which transport error Telegram answers with', async () => {
+    connect(() => [{ body: new TlWriter().int(-404).result(), bare: true }]);
+    const error = await getChannelDifference(input).catch((thrown: unknown) => thrown);
+    expect(error).toBeInstanceOf(TransportError);
+    expect(error).toMatchObject({ code: 404 });
+  });
+
+  test('stops at the end of its time, also when other messages keep coming', async () => {
+    let timer: ReturnType<typeof setInterval> | undefined;
+    const telegram = connect((asked) => {
+      timer = setInterval(() => void telegram.say(asked, { body: encodeMsgsAck([1n]), sequence: 0 }), 10);
+      return [];
+    });
+    const started = performance.now();
+    await expect(invoke({ session, body: new Uint8Array(4), timeoutMs: 100 })).rejects.toThrow('timed out');
+    clearInterval(timer);
+    expect(performance.now() - started).toBeLessThan(1000);
+    expect(telegram.closed).toBe(true);
+  });
+
+  test('stops at the end of its time when nobody answers the upgrade', async () => {
+    globalThis.fetch = ((_: string, init: RequestInit) => new Promise((_resolve, reject) => {
+      init.signal!.addEventListener('abort', () => reject(init.signal!.reason as Error));
+    })) as unknown as typeof fetch;
+    await expect(invoke({ session, body: new Uint8Array(4), timeoutMs: 30 })).rejects.toThrow('did not answer in time');
+  });
+
+  test('refuses a message with the id of a client or with padding out of range', async () => {
+    const body = empty(8);
+    for (const [reply, message] of [
+      [{ after: 2n }, 'id of a client'],
+      [{ padding: 8 }, 'length is invalid'],
+      [{ padding: 1032 }, 'length is invalid'],
+    ] as const) {
+      connect((asked) => [{ body: result(asked.messageId, body), ...reply }]);
+      await expect(getChannelDifference(input)).rejects.toThrow(message);
+    }
+  });
+
+  test('refuses a container whose messages reach outside it', async () => {
+    for (const length of [-16, 64]) {
+      connect(() => [{ body: new TlWriter().uint(0x73f1f8dc).int(2 ** 31 - 1).long(501n).int(0).int(length).result(), sequence: 0 }]);
+      await expect(getChannelDifference(input)).rejects.toThrow('length is invalid');
+    }
+  });
+
+  test('leaves a notice about another message alone', async () => {
+    const telegram = connect((asked, count) => (count === 1 ? [
+      { body: new TlWriter().uint(0xa7eff811).long(asked.messageId - 4n).int(1).int(16).result(), sequence: 0 },
+      { body: new TlWriter().uint(0xedab447b).long(asked.messageId - 4n).int(1).int(48).long(7n).result(), sequence: 0 },
+      { body: result(asked.messageId, empty(8)) },
+    ] : []));
+    expect((await getChannelDifference(input)).diff.pts).toBe(8);
+    await telegram.settled();
+    expect(telegram.asked).toHaveLength(2);
   });
 });

@@ -44,12 +44,12 @@ The blocker was never crypto or TL. It was the mental model: every client librar
 
 ## What is actually inside
 
-The whole client is ~900 lines of TypeScript and three small dependencies. Nothing here is a wrapper around gramJS or mtcute's client class.
+The whole client is ~900 lines of TypeScript and two small dependencies. Nothing here is a wrapper around gramJS or mtcute's client class.
 
-- **Transport** (`src/transport.ts`): obfuscated abridged MTProto over a Workers *outbound* WebSocket. `fetch('https://venus.web.telegram.org/apiws', { headers: { Upgrade: 'websocket' } })`, then `response.webSocket.accept()`. The 64-byte obfuscation header is generated with the forbidden-prefix rules (`0xef`, `HEAD`, `POST`, `GET `, `0xeeeeeeee`, zero bytes 4..8). AES-256-CTR runs on WebCrypto with a partial-block carry so packets need not align to 16 bytes. Abridged framing handles both the 1-byte and the `0x7f` + 3-byte length forms.
-- **Message layer** (`src/client.ts`): MTProto 2.0 KDF (`x = 0` client → server, `8` server → client), `msg_key` from `SHA-256(authKey[88..120] ‖ plaintext)[8..24]`, AES-IGE over the block cipher of `@noble/ciphers`, 12–27 bytes of random padding, `msg_id` as unix time in 2⁻³² s rounded to a multiple of 4 and strictly increasing. Inbound: `auth_key_id` check, `msg_key` recomputation, session id check, length sanity.
+- **Transport** (`src/transport.ts`): obfuscated abridged MTProto over a Workers *outbound* WebSocket. `fetch('https://venus.web.telegram.org/apiws', { headers: { Upgrade: 'websocket' } })`, then `response.webSocket.accept()`. The 64-byte obfuscation header is generated with the forbidden-prefix rules (`0xef`, `HEAD`, `POST`, `GET `, `0xeeeeeeee`, zero bytes 4..8). AES-256-CTR runs on WebCrypto with a partial-block carry so packets need not align to 16 bytes. Abridged framing handles both the 1-byte and the `0x7f` + 3-byte length forms, and a 4-byte answer is thrown as the `TransportError` it is (404: Telegram does not know the key, 429: too many connections).
+- **Message layer** (`src/client.ts`): MTProto 2.0 KDF (`x = 0` client → server, `8` server → client), `msg_key` from `SHA-256(authKey[88..120] ‖ plaintext)[8..24]`, AES-IGE from [`aes-ige`](packages/aes-ige), written for this client, 12–27 bytes of random padding, `msg_id` as unix time in 2⁻³² s rounded to a multiple of 4 and strictly increasing. Inbound: `auth_key_id` check, `msg_key` recomputation, session id, parity of `msg_id`, length and padding as the [security guidelines](https://core.telegram.org/mtproto/security_guidelines) ask.
 - **Protocol state machine** (`src/client.ts`): `msg_container`, `rpc_result`, `bad_server_salt` (retry with the salt Telegram sent), `bad_msg_notification` codes 16/17 (clock skew, retry with a fresh id), `new_session_created` (adopt salt), `gzip_packed`, `msgs_ack`. Content-related server messages are acked before the socket closes, so Telegram does not resend them into the void.
-- **TL** (`src/tl.ts`): a 60-line hand writer (`uint`, `int`, `long`, `string`, `bytes`, `vector`) for requests, and the generated `@mtcute/tl` reader map for responses. That reader map is the one dependency that costs bytes, and it is why any layer-223 constructor decodes without you writing a parser.
+- **TL** (`src/tl.ts`): a 60-line hand writer (`uint`, `int`, `long`, `string`, `bytes`, `vector`) for requests, and the reader functions that `@mtcute/tl` generates for responses. They are most of the bundle, and they are why any layer-223 constructor decodes without you writing a parser. Only those that a page of channel messages needs are made at the start (`src/tl-readers.js`); the others wait until a response holds one.
 - **Session** (`src/session.ts`): parses a gramJS `StringSession` (version 1). The auth key inside it is the product of the DH handshake you ran once on a laptop. The Worker never runs `req_pq`. It reuses the key across every alarm, every eviction, every redeploy.
 
 Design rule that makes it fit in the budget: **one RPC per socket.** Connect, send, read until `rpc_result`, ack, close. No connection pool, no keepalive, no update loop, no reconnect logic. The DO's alarm is the loop.
@@ -62,9 +62,22 @@ Design rule that makes it fit in the budget: **one RPC per socket.** Connect, se
 | `getChannelDifference`, empty result | 3 ms | 4 ms |
 | `getChannelDifference`, one page of updates | 4 ms | 8 ms |
 
-50 alarms in a row, 0 killed by `exceededResources`. The AES underneath has changed since; opening a 4 kB answer takes it 0.07 ms against 0.05 ms before. Wall time per tick is 1.5–2.5 s, almost all of it waiting on Telegram; CPU is what the platform bills and kills on.
+50 alarms in a row, 0 killed by `exceededResources`. Wall time per tick is 1.5–2.5 s, almost all of it waiting on Telegram; CPU is what the platform bills and kills on.
 
-Bundle for the example Durable Object: **417 KiB raw, 76.9 KiB gzip**, of which the TL reader map is the majority. The production deployment this was extracted from measures 65.7 KiB.
+That was an earlier version. This one does less work. CPU in a local workerd, against a Telegram played on the same machine:
+
+| Measurement | Then | Now |
+|---|---|---|
+| Start of the isolate, on top of an empty Worker | 15.6 ms | 7.5 ms |
+| First call: empty result | 4.7 ms | 4.6 ms |
+| First call: 5 messages (3 kB) | 7.8 ms | 7.6 ms |
+| First call: 100 messages (48 kB) | 13.3 ms | 9.2 ms |
+| Later calls: empty result | 0.8 ms | 0.8 ms |
+| Later calls: 100 messages | 2.1 ms | 1.6 ms |
+
+An alarm every few minutes often finds a new isolate, so the first call is the one to look at. Half of what a later small call costs is opening the WebSocket, which is not ours to make cheaper.
+
+Bundle for the example Durable Object: **374 KiB raw, 77 KiB gzip**, of which the TL readers are the majority.
 
 The auth key survived every DO eviction, `wrangler deploy`, and a deliberate `ctx.abort()` test. Telegram only requires `initConnection` once per key + layer, so after the first successful call every subsequent request is a naked method.
 
@@ -123,6 +136,7 @@ The session string is a logged-in user account. Treat it like a password: Worker
 // The primitive. Any method you can serialize.
 invoke({ session, body, serverSalt?, attempts?, timeoutMs? })
   → { value, serverSalt, requestMessages, responseBytes }
+// throws RpcError (Telegram refused the method) or TransportError (it refused the packet)
 
 // Wrap the first call after a new auth key.
 wrapInitConnection(body, { apiId, deviceModel?, systemVersion?, appVersion?, langCode? })
@@ -146,10 +160,11 @@ To call any other method: serialize it with `@mtcute/tl`'s writer map (`TlBinary
 
 - One RPC per WebSocket. Fine for polling; wrong for chatty flows.
 - No update stream, no `getDifference` for the account as a whole, no file parts. Add them by serializing the method; the message layer does not care.
-- Layer 223, pinned by `@mtcute/tl`. Bump the dependency to move.
+- Layer 223. To move, raise `@mtcute/tl` and `TL_LAYER`, then `bun run readers`.
+- `timeoutMs` is for the whole call, 15 seconds by default. A call that runs out of time may still have reached Telegram: do not repeat a method that changes something without looking first.
 - `msg_id` uses `Date.now()` with no server time offset. Telegram tolerates ~30 s of skew and the client retries on codes 16/17; Workers clocks have not been a problem in production.
 - Only the DC the session was created on is contacted. No DC migration. If your account lives on DC 4 the session says so and the client goes to `vesta`.
-- Not audited. The block cipher and the hashes are other people's, the IGE chain and the message layer are written here. The crypto matches the gramJS IGE vectors and Node's AES-CTR bit for bit (see `test/`), and the TL encoder is checked against mtcute's generated writer, but this is a from-scratch implementation of a protocol with sharp edges. Use a dedicated account.
+- Not audited by a third party. The hashes and AES-CTR are WebCrypto's; AES-IGE and the message layer are written here. The crypto matches the vectors of FIPS 197, OpenSSL and gramJS, and Node's AES bit for bit (see `test/`), and the TL encoder is checked against mtcute's generated writer, but this is a from-scratch implementation of a protocol with sharp edges. Use a dedicated account.
 
 ## Development
 
@@ -159,12 +174,13 @@ bun run check     # tsc
 bun test          # crypto vectors, TL oracle, reducers, whole calls against a played Telegram
 bun run size      # wrangler dry-run of the example + gzip
 bun run build     # dist/ with declarations
+bun run readers   # src/tl-readers.js from @mtcute/tl
 ```
 
-To release, raise `version` in `package.json`, merge, then push the tag `v<version>`. `release.yml` publishes it to npm.
+To release, raise `version` in `package.json`, merge, then push the tag `v<version>`; for `aes-ige` it is `packages/aes-ige/package.json` and `aes-ige-v<version>`. `release.yml` publishes to npm. When both change, `aes-ige` goes first.
 
 ## Credits
 
-Extracted from the `mood-converge` Worker behind [buxx.me](https://buxx.me), where it replaced a VPS reconcile job. AES from [`@noble/ciphers`](https://github.com/paulmillr/noble-ciphers). TL schema and reader from [mtcute](https://github.com/mtcute/mtcute). Session format from [gramJS](https://github.com/gram-js/gramjs).
+Extracted from the `mood-converge` Worker behind [buxx.me](https://buxx.me), where it replaced a VPS reconcile job. TL schema and readers from [mtcute](https://github.com/mtcute/mtcute), see [NOTICE.md](NOTICE.md). Session format from [gramJS](https://github.com/gram-js/gramjs).
 
 MIT.

@@ -5,7 +5,8 @@
     "declaration": true,
     "outDir": "dist",
     "rootDir": "src",
-    "types": ["@cloudflare/workers-types"]
+    "types": ["@cloudflare/workers-types"],
+    "paths": {}
   },
   "include": ["src"]
 }

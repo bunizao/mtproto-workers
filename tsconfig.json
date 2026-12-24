@@ -12,7 +12,10 @@
     "verbatimModuleSyntax": true,
     "allowImportingTsExtensions": true,
     "rewriteRelativeImportExtensions": true,
-    "noEmit": true
+    "noEmit": true,
+    "paths": {
+      "aes-ige": ["./packages/aes-ige/src/index.ts"]
+    }
   },
-  "include": ["src", "test", "examples", "scripts"]
+  "include": ["src", "test", "examples", "scripts", "packages/*/src", "packages/*/test"]
 }

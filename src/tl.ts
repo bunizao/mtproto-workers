@@ -1,5 +1,5 @@
-import { __tlReaderMap } from '@mtcute/tl/binary/reader.js';
 import { TlBinaryReader } from '@mtcute/tl-runtime';
+import { loadReader, readers } from './tl-readers.js';
 
 export type TlObject = { _: string; [key: string]: unknown };
 
@@ -129,7 +129,7 @@ export function readTlBytes(value: Uint8Array, offset: number): Uint8Array {
   const length = first === 254
     ? value[offset + 1] | (value[offset + 2] << 8) | (value[offset + 3] << 16)
     : first;
-  return value.slice(offset + headerLength, offset + headerLength + length);
+  return value.subarray(offset + headerLength, offset + headerLength + length);
 }
 
 function readTlString(value: Uint8Array, offset: number): string {
@@ -137,8 +137,20 @@ function readTlString(value: Uint8Array, offset: number): string {
 }
 
 export async function gunzip(value: Uint8Array): Promise<Uint8Array> {
-  const stream = new Blob([value.slice().buffer]).stream().pipeThrough(new DecompressionStream('gzip'));
+  const stream = new Blob([value as Uint8Array<ArrayBuffer>]).stream().pipeThrough(new DecompressionStream('gzip'));
   return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+/** `TlBinaryReader` that makes the reader of a constructor when it first meets one. */
+class ApiReader extends TlBinaryReader {
+  override object(id = this.uint()): unknown {
+    if (!(id in readers)) {
+      loadReader(id);
+      // Vectors, booleans and null have none, and are not looked for again.
+      readers[id] ??= undefined;
+    }
+    return super.object(id);
+  }
 }
 
 /**
@@ -168,7 +180,7 @@ export async function decodeTlObject(value: Uint8Array): Promise<TlObject> {
   if (constructor === GZIP_PACKED) {
     return decodeTlObject(await gunzip(readTlBytes(value, 4)));
   }
-  return new TlBinaryReader(__tlReaderMap, value).object() as TlObject;
+  return new ApiReader(readers as never, value).object() as TlObject;
 }
 
 export class RpcError extends Error {

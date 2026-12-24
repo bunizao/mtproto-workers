@@ -20,7 +20,7 @@ export type InvokeInput = {
   serverSalt?: string;
   /** Attempts per call. Retries only follow `bad_server_salt` / `bad_msg_notification`. */
   attempts?: number;
-  /** Receive timeout per packet. */
+  /** How long the whole call may take, 15 seconds by default. */
   timeoutMs?: number;
 };
 
@@ -38,6 +38,14 @@ type Envelope = {
   sequence: number;
   body: Uint8Array;
 };
+
+/** What Telegram answers instead of a message: 404 for a key it does not know, 429 for too many connections. */
+export class TransportError extends Error {
+  constructor(readonly code: number) {
+    super(`Telegram transport error ${code}`);
+    this.name = 'TransportError';
+  }
+}
 
 type ProtocolEvent =
   | { type: 'result'; value: TlObject }
@@ -72,13 +80,14 @@ class ByteReader {
   }
 
   bytes(length: number): Uint8Array {
-    const result = this.value.slice(this.offset, this.offset + length);
+    if (length < 0 || length > this.value.length - this.offset) throw new Error('Telegram response length is invalid');
+    const result = this.value.subarray(this.offset, this.offset + length);
     this.offset += length;
     return result;
   }
 
   rest(): Uint8Array {
-    return this.value.slice(this.offset);
+    return this.value.subarray(this.offset);
   }
 }
 
@@ -117,12 +126,12 @@ function nextMessageId(previous: bigint, timeOffsetSeconds: number): bigint {
 async function deriveMessageKey(authKey: Uint8Array, messageKey: Uint8Array, outgoing: boolean) {
   const offset = outgoing ? 0 : 8;
   const [a, b] = await Promise.all([
-    digest('SHA-256', concatBytes(messageKey, authKey.slice(offset, offset + 36))),
-    digest('SHA-256', concatBytes(authKey.slice(offset + 40, offset + 76), messageKey)),
+    digest('SHA-256', concatBytes(messageKey, authKey.subarray(offset, offset + 36))),
+    digest('SHA-256', concatBytes(authKey.subarray(offset + 40, offset + 76), messageKey)),
   ]);
   return {
-    key: concatBytes(a.slice(0, 8), b.slice(8, 24), a.slice(24, 32)),
-    iv: concatBytes(b.slice(0, 8), a.slice(8, 24), b.slice(24, 32)),
+    key: concatBytes(a.subarray(0, 8), b.subarray(8, 24), a.subarray(24, 32)),
+    iv: concatBytes(b.subarray(0, 8), a.subarray(8, 24), b.subarray(24, 32)),
   };
 }
 
@@ -146,8 +155,8 @@ async function encryptMessage(input: {
   const minimumPadding = 12;
   const padding = minimumPadding + ((16 - ((header.length + minimumPadding) % 16)) % 16);
   const inner = concatBytes(header, randomBytes(padding));
-  const largeKey = await digest('SHA-256', concatBytes(input.authKey.slice(88, 120), inner));
-  const messageKey = largeKey.slice(8, 24);
+  const largeKey = await digest('SHA-256', concatBytes(input.authKey.subarray(88, 120), inner));
+  const messageKey = largeKey.subarray(8, 24);
   const { key, iv } = await deriveMessageKey(input.authKey, messageKey, true);
   return concatBytes(input.authKeyId, messageKey, igeEncrypt(inner, key, iv));
 }
@@ -158,13 +167,14 @@ async function decryptMessage(input: {
   authKeyId: Uint8Array;
   sessionId: bigint;
 }): Promise<Envelope> {
-  if (!equalBytes(input.packet.slice(0, 8), input.authKeyId)) {
+  if (input.packet.length === 4) throw new TransportError(Math.abs(new ByteReader(input.packet).int()));
+  if (!equalBytes(input.packet.subarray(0, 8), input.authKeyId)) {
     throw new Error('Telegram response used an unexpected auth key');
   }
-  const messageKey = input.packet.slice(8, 24);
+  const messageKey = input.packet.subarray(8, 24);
   const { key, iv } = await deriveMessageKey(input.authKey, messageKey, false);
-  const inner = igeDecrypt(input.packet.slice(24), key, iv);
-  const expected = (await digest('SHA-256', concatBytes(input.authKey.slice(96, 128), inner))).slice(8, 24);
+  const inner = igeDecrypt(input.packet.subarray(24), key, iv);
+  const expected = (await digest('SHA-256', concatBytes(input.authKey.subarray(96, 128), inner))).subarray(8, 24);
   if (!equalBytes(messageKey, expected)) throw new Error('Telegram response msg_key mismatch');
 
   const reader = new ByteReader(inner);
@@ -172,9 +182,11 @@ async function decryptMessage(input: {
   const returnedSessionId = reader.long();
   if (returnedSessionId !== input.sessionId) throw new Error('Telegram response session mismatch');
   const messageId = reader.long();
+  if ((messageId & 1n) === 0n) throw new Error('Telegram response has the message id of a client');
   const sequence = reader.int();
   const length = reader.int();
-  if (length <= 0 || length % 4 !== 0 || length > inner.length - 32) {
+  const padding = inner.length - 32 - length;
+  if (length <= 0 || length % 4 !== 0 || padding < 12 || padding > 1024) {
     throw new Error('Telegram response length is invalid');
   }
   return { serverSalt, messageId, sequence, body: reader.bytes(length) };
@@ -203,14 +215,15 @@ async function readProtocolEvents(body: Uint8Array, requestId: bigint, ackIds: b
     if (result._ === 'mt_rpc_error') throw rpcErrorFrom(result);
     return [{ type: 'result', value: result }];
   }
+  // A notice about another message, such as an ack, does not concern the request.
   if (constructor === BAD_SERVER_SALT) {
-    reader.long();
+    if (reader.long() !== requestId) return [{ type: 'ignore' }];
     reader.int();
     reader.int();
     return [{ type: 'retry', serverSalt: reader.long() }];
   }
   if (constructor === BAD_MSG_NOTIFICATION) {
-    reader.long();
+    if (reader.long() !== requestId) return [{ type: 'ignore' }];
     reader.int();
     const errorCode = reader.int();
     // 16/17: msg_id too low/high, the clock skew case. Re-send with a fresh id.
@@ -235,12 +248,13 @@ async function readProtocolEvents(body: Uint8Array, requestId: bigint, ackIds: b
  * result, close. No client class, no update loop, no DH, no Node polyfills.
  */
 export async function invoke(input: InvokeInput): Promise<InvokeResult> {
+  const deadline = Date.now() + (input.timeoutMs ?? 15_000);
   const session = parseStringSession(input.session);
   const authKeyId = (await digest('SHA-1', session.authKey)).slice(-8);
   const randomSession = randomBytes(8);
   const sessionId = new DataView(randomSession.buffer).getBigInt64(0, true);
   const transport = new WorkerWebSocketTransport();
-  await transport.connect(TELEGRAM_DC_HOSTS[session.dcId]);
+  await transport.connect(TELEGRAM_DC_HOSTS[session.dcId], deadline - Date.now());
 
   let serverSalt = input.serverSalt ? BigInt(input.serverSalt) : 0n;
   let lastMessageId = 0n;
@@ -270,7 +284,7 @@ export async function invoke(input: InvokeInput): Promise<InvokeResult> {
 
       let retry = false;
       while (!retry) {
-        const encryptedResponse = await transport.receivePacket(input.timeoutMs);
+        const encryptedResponse = await transport.receivePacket(deadline - Date.now());
         responseBytes += encryptedResponse.length;
         const envelope = await decryptMessage({
           packet: encryptedResponse,
@@ -291,7 +305,7 @@ export async function invoke(input: InvokeInput): Promise<InvokeResult> {
             if (ackIds.length > 0) {
               const ackMessageId = nextMessageId(lastMessageId, 0);
               lastMessageId = ackMessageId;
-              await transport.send(await encryptMessage({
+              const ack = await encryptMessage({
                 authKey: session.authKey,
                 authKeyId,
                 serverSalt,
@@ -299,7 +313,9 @@ export async function invoke(input: InvokeInput): Promise<InvokeResult> {
                 messageId: ackMessageId,
                 sequence: contentCount * 2,
                 body: encodeMsgsAck([...new Set(ackIds)]),
-              }));
+              });
+              // The answer is here. A socket that has closed since only means that Telegram sends it once more.
+              await transport.send(ack).catch(() => {});
             }
             return {
               value: event.value,
