@@ -5,9 +5,9 @@
     "": {
       "name": "mtproto-workers",
       "dependencies": {
-        "@cryptography/aes": "^0.1.1",
         "@mtcute/tl": "^223.0.0",
         "@mtcute/tl-runtime": "^0.32.0",
+        "@noble/ciphers": "^2.5.0",
       },
       "devDependencies": {
         "@cloudflare/workers-types": "^4.20250906.0",
@@ -159,6 +159,8 @@
     "@mtcute/tl": ["@mtcute/tl@223.0.0", "", { "dependencies": { "long": "5.2.3" } }, "sha512-RBppaVVpp+YsGC5PTsZ2hk1NI4rI0iAj7ll9urbUmII9OCaOMSswiF9ZcjQ1aQhofey8Im87DRhxpiBZQ4OEUg=="],
 
     "@mtcute/tl-runtime": ["@mtcute/tl-runtime@0.32.0", "", { "dependencies": { "@fuman/utils": "0.0.21", "long": "^5.3.2" } }, "sha512-9TdepMheddBismZDYVng9a0m+D4TqUPWcFc83JiArsXv+pmQiNWzXcoyoTUODUA35i6VOIdO5CuNd8hnKoZHpg=="],
+
+    "@noble/ciphers": ["@noble/ciphers@2.5.0", "", {}, "sha512-8GB6VZwFrAex77/Mu3UBHhoTKxod8lc0yXxoGyhhyp9uXDLBVE4LoIQCJyOcQInmU7s7GcT0jqa3Vm7aTu7Xww=="],
 
     "@poppinss/colors": ["@poppinss/colors@4.1.6", "", { "dependencies": { "kleur": "^4.1.5" } }, "sha512-H9xkIdFswbS8n1d6vmRd8+c10t2Qe+rZITbbDHHkQixH5+2x1FDGmi/0K+WgWiqQFKPSlIYB7jlH6Kpfn6Fleg=="],
 

@@ -1,5 +1,5 @@
-import { invoke, type InvokeResult } from '../client';
-import { TlWriter, rpcErrorFrom, wrapInitConnection, type InitConnection, type TlObject } from '../tl';
+import { invoke, type InvokeResult } from '../client.ts';
+import { TlWriter, rpcErrorFrom, wrapInitConnection, type InitConnection, type TlObject } from '../tl.ts';
 
 const GET_CHANNEL_DIFFERENCE = 0x03173d78;
 const GET_MESSAGES = 0xad8c9a23;

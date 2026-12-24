@@ -3,6 +3,13 @@
   "version": "0.1.0",
   "description": "MTProto 2.0 client for Cloudflare Workers and Durable Objects: real Telegram RPCs from the edge, under the 10 ms CPU budget",
   "license": "MIT",
+  "author": "bunizao",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/bunizao/mtproto-workers.git"
+  },
+  "homepage": "https://github.com/bunizao/mtproto-workers#readme",
+  "bugs": "https://github.com/bunizao/mtproto-workers/issues",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -19,9 +26,10 @@
   ],
   "sideEffects": false,
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
     "check": "tsc --noEmit",
     "test": "bun test",
+    "prepack": "bun run build",
     "size": "cd examples/channel-watcher && wrangler deploy --dry-run --outdir ../../.size && gzip -9 -k -f ../../.size/index.js && ls -l ../../.size/index.js.gz",
     "session": "bun run scripts/make-session.ts"
   },
@@ -36,9 +44,9 @@
     "mtcute"
   ],
   "dependencies": {
-    "@cryptography/aes": "^0.1.1",
     "@mtcute/tl": "^223.0.0",
-    "@mtcute/tl-runtime": "^0.32.0"
+    "@mtcute/tl-runtime": "^0.32.0",
+    "@noble/ciphers": "^2.5.0"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20250906.0",
