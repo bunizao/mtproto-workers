@@ -3,6 +3,7 @@
 // page to a webhook. This is the shape that runs in production behind
 // buxx.me/mood (five-minute alarms since 2026-09-03).
 import { DurableObject } from 'cloudflare:workers';
+import { timingSafeEqual } from 'node:crypto';
 import { checkMessages, getChannelDifference, type ChannelDiff } from '../../../src';
 
 interface Env {
@@ -194,9 +195,16 @@ export class ChannelWatcher extends DurableObject<Env> {
   }
 }
 
+async function isAdmin(request: Request, env: Env): Promise<boolean> {
+  if (!env.ADMIN_SECRET) return false;
+  const [given, expected] = await Promise.all([request.headers.get('authorization') ?? '', `Bearer ${env.ADMIN_SECRET}`]
+    .map((value) => crypto.subtle.digest('SHA-256', new TextEncoder().encode(value))));
+  return timingSafeEqual(new Uint8Array(given), new Uint8Array(expected));
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-    if (request.headers.get('authorization') !== `Bearer ${env.ADMIN_SECRET}`) return json({ error: 'not_found' }, 404);
+    if (!await isAdmin(request, env)) return json({ error: 'not_found' }, 404);
     const url = new URL(request.url);
     const stub = env.WATCHER.getByName(objectName);
     return stub.fetch(new Request(`https://watcher.internal${url.pathname}${url.search}`, request));
