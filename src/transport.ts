@@ -6,7 +6,8 @@ type PacketWaiter = {
   timeout: ReturnType<typeof setTimeout>;
 };
 
-const CLOSED = new Error('Telegram WebSocket closed');
+// Made when it is needed: an error at the top of the file makes V8 read the whole bundle again to say where it was.
+const closedError = () => new Error('Telegram WebSocket closed');
 const ABRIDGED_TAG = new Uint8Array([0xef, 0xef, 0xef, 0xef]);
 
 function isForbiddenHeader(value: Uint8Array): boolean {
@@ -24,19 +25,25 @@ export class WorkerWebSocketTransport {
   private socket?: WebSocket;
   private encryptor?: AesCtrStream;
   private decryptor?: AesCtrStream;
-  private buffered = new Uint8Array();
+  /** Received and not yet handed out, in pieces, with how much there is and how much the next packet needs. */
+  private pieces: Uint8Array[] = [];
+  private received = 0;
+  private needed = 1;
   private packets: Uint8Array[] = [];
   private waiters: PacketWaiter[] = [];
   private processing = Promise.resolve();
   private closed = true;
 
-  async connect(host: string): Promise<void> {
+  async connect(host: string, timeoutMs = 15_000): Promise<void> {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(new Error('Telegram did not answer in time')), Math.max(timeoutMs, 0));
     const response = await fetch(`https://${host}/apiws`, {
+      signal: controller.signal,
       headers: {
         Upgrade: 'websocket',
         'Sec-WebSocket-Protocol': 'binary',
       },
-    });
+    }).finally(() => clearTimeout(timeout));
     const socket = (response as Response & { webSocket?: WebSocket }).webSocket;
     if (!socket) throw new Error(`Telegram WebSocket upgrade failed with ${response.status}`);
 
@@ -62,14 +69,15 @@ export class WorkerWebSocketTransport {
         .then(() => this.receive(data))
         .catch((error) => this.fail(error instanceof Error ? error : new Error(String(error))));
     });
-    socket.addEventListener('close', () => this.fail(CLOSED));
+    // In line behind what came before it, which is still being decrypted.
+    socket.addEventListener('close', () => { this.processing = this.processing.then(() => this.fail()); });
     socket.addEventListener('error', () => this.fail(new Error('Telegram WebSocket failed')));
     (socket as WebSocket & { accept(): void }).accept();
     socket.send(header);
   }
 
   async send(packet: Uint8Array): Promise<void> {
-    if (this.closed || !this.socket || !this.encryptor) throw CLOSED;
+    if (this.closed || !this.socket || !this.encryptor) throw closedError();
     const words = packet.length / 4;
     const prefix = words < 127
       ? new Uint8Array([words])
@@ -80,7 +88,7 @@ export class WorkerWebSocketTransport {
   receivePacket(timeoutMs = 15_000): Promise<Uint8Array> {
     const packet = this.packets.shift();
     if (packet) return Promise.resolve(packet);
-    if (this.closed) return Promise.reject(CLOSED);
+    if (this.closed) return Promise.reject(closedError());
     return new Promise((resolve, reject) => {
       const waiter: PacketWaiter = {
         resolve,
@@ -88,7 +96,7 @@ export class WorkerWebSocketTransport {
         timeout: setTimeout(() => {
           this.waiters = this.waiters.filter((candidate) => candidate !== waiter);
           reject(new Error('Telegram response timed out'));
-        }, timeoutMs),
+        }, Math.max(timeoutMs, 0)),
       };
       this.waiters.push(waiter);
     });
@@ -98,39 +106,49 @@ export class WorkerWebSocketTransport {
     if (this.closed) return;
     this.closed = true;
     this.socket?.close(1000, 'tick complete');
-    this.fail(CLOSED);
+    this.fail();
   }
 
   private async receive(encrypted: Uint8Array): Promise<void> {
     if (!this.decryptor) throw new Error('Telegram decryptor is not initialized');
-    this.buffered = concatBytes(this.buffered, await this.decryptor.apply(encrypted));
-    while (this.buffered.length > 0) {
-      const first = this.buffered[0];
+    this.pieces.push(await this.decryptor.apply(encrypted));
+    this.received += encrypted.length;
+    // Joined once there is a whole packet: joining every piece costs the square of their number.
+    if (this.received < this.needed) return;
+    let buffered = this.pieces.length === 1 ? this.pieces[0] : concatBytes(...this.pieces);
+    for (;;) {
+      const first = buffered[0];
       const prefixLength = first === 0x7f ? 4 : 1;
-      if (this.buffered.length < prefixLength) return;
+      this.needed = prefixLength;
+      if (buffered.length < this.needed) break;
       const words = first === 0x7f
-        ? this.buffered[1] | (this.buffered[2] << 8) | (this.buffered[3] << 16)
+        ? buffered[1] | (buffered[2] << 8) | (buffered[3] << 16)
         : first;
-      const length = words * 4;
-      if (length <= 0) throw new Error('Telegram returned an invalid abridged frame');
-      if (this.buffered.length < prefixLength + length) return;
-      const packet = this.buffered.slice(prefixLength, prefixLength + length);
-      this.buffered = this.buffered.slice(prefixLength + length);
-      const waiter = this.waiters.shift();
-      if (waiter) {
-        clearTimeout(waiter.timeout);
-        waiter.resolve(packet);
-      } else {
-        this.packets.push(packet);
-      }
+      if (words === 0 || first > 0x7f) throw new Error('Telegram returned an invalid abridged frame');
+      this.needed = prefixLength + words * 4;
+      if (buffered.length < this.needed) break;
+      this.deliver(buffered.subarray(prefixLength, this.needed));
+      buffered = buffered.subarray(this.needed);
     }
+    this.pieces = buffered.length > 0 ? [buffered] : [];
+    this.received = buffered.length;
   }
 
-  private fail(error: Error): void {
+  private deliver(packet: Uint8Array): void {
+    const waiter = this.waiters.shift();
+    if (!waiter) {
+      this.packets.push(packet);
+      return;
+    }
+    clearTimeout(waiter.timeout);
+    waiter.resolve(packet);
+  }
+
+  private fail(error?: Error): void {
     this.closed = true;
     for (const waiter of this.waiters.splice(0)) {
       clearTimeout(waiter.timeout);
-      waiter.reject(error);
+      waiter.reject(error ?? closedError());
     }
   }
 }

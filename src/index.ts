@@ -1,4 +1,4 @@
-export { invoke, probeTransport, type InvokeInput, type InvokeResult } from './client.ts';
+export { invoke, probeTransport, TransportError, type InvokeInput, type InvokeResult } from './client.ts';
 export { parseStringSession, TELEGRAM_DC_HOSTS, type Session } from './session.ts';
 export {
   TL_LAYER,
